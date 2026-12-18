@@ -11,26 +11,15 @@ import re
 import os
 import shutil
 import logging
+import threading
 import collections.abc
-import tabulate as tabmod
 from wcwidth import wcswidth
-from tabulate import tabulate
-from prettytable import PrettyTable
 from platformdirs import user_log_dir
-from prompt_toolkit.layout import Layout
 from itertools import accumulate, takewhile
-from prompt_toolkit.application import Application
-from prompt_toolkit.key_binding import KeyBindings
-from prompt_toolkit.layout.containers import HSplit, Window
-from prompt_toolkit.application.current import get_app_or_none
-from prompt_toolkit.layout.controls import FormattedTextControl
-from prompt_toolkit.formatted_text import ANSI, to_formatted_text
 from typing import Any, List, Optional, Sequence, Set, Tuple, Union, Dict, Iterable
-from prompt_toolkit.formatted_text.utils import fragment_list_width, split_lines, get_cwidth
 
 
 '''settings'''
-tabmod.WIDE_CHARS_MODE = True
 NoTruncSpec = Optional[Sequence[Union[int, str]]]
 ANSI_CSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 AMBIGUOUS_MAP: Dict[str, str] = {"·": ".", "•": "*", "…": "...", "“": '"', "”": '"', "„": '"', "‟": '"', "‘": "'", "’": "'", "‚": "'", "‛": "'", "—": "-", "–": "-", "−": "-", "　": " "}
@@ -42,22 +31,29 @@ class LoggerHandle():
     appname, appauthor = 'musicdl', 'zcjin'
     os.makedirs((log_dir := user_log_dir(appname=appname, appauthor=appauthor)), exist_ok=True)
     log_file_path = os.path.join(log_dir, "musicdl.log")
+    _file_lock = threading.Lock()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", handlers=[logging.FileHandler(log_file_path, encoding="utf-8"), logging.StreamHandler()])
+    '''_appendfile'''
+    @staticmethod
+    def _appendfile(message: str):
+        with LoggerHandle._file_lock:
+            with open(LoggerHandle.log_file_path, 'a', encoding='utf-8') as fp:
+                fp.write(message + '\n')
     '''log'''
     @staticmethod
     def log(level, message): logging.getLogger(LoggerHandle.appname).log(level, str(message))
     '''debug'''
     @staticmethod
-    def debug(message: str, disable_print: bool = False): message = str(message); open(LoggerHandle.log_file_path, 'a', encoding='utf-8').write(message + '\n') if disable_print else LoggerHandle.log(logging.DEBUG, message)
+    def debug(message: str, disable_print: bool = False): message = str(message); LoggerHandle._appendfile(message) if disable_print else LoggerHandle.log(logging.DEBUG, message)
     '''info'''
     @staticmethod
-    def info(message: str, disable_print: bool = False): message = str(message); open(LoggerHandle.log_file_path, 'a', encoding='utf-8').write(message + '\n') if disable_print else LoggerHandle.log(logging.INFO, message)
+    def info(message: str, disable_print: bool = False): message = str(message); LoggerHandle._appendfile(message) if disable_print else LoggerHandle.log(logging.INFO, message)
     '''warning'''
     @staticmethod
-    def warning(message: str, disable_print: bool = False): message = str(message); open(LoggerHandle.log_file_path, 'a', encoding='utf-8').write(message + '\n') if disable_print else LoggerHandle.log(logging.WARNING, message if '\033[31m' in message else colorize(message, 'red'))
+    def warning(message: str, disable_print: bool = False): message = str(message); LoggerHandle._appendfile(message) if disable_print else LoggerHandle.log(logging.WARNING, message if '\033[31m' in message else colorize(message, 'red'))
     '''error'''
     @staticmethod
-    def error(message: str, disable_print: bool = False): message = str(message); open(LoggerHandle.log_file_path, 'a', encoding='utf-8').write(message + '\n') if disable_print else LoggerHandle.log(logging.ERROR, message if '\033[31m' in message else colorize(message, 'red'))
+    def error(message: str, disable_print: bool = False): message = str(message); LoggerHandle._appendfile(message) if disable_print else LoggerHandle.log(logging.ERROR, message if '\033[31m' in message else colorize(message, 'red'))
 
 
 '''colorize'''
@@ -76,6 +72,7 @@ def printfullline(ch: str = "*", end: str = '\n', terminal_right_space_len: int 
 
 '''printtable'''
 def printtable(titles, items, terminal_right_space_len=4):
+    from prettytable import PrettyTable
     assert isinstance(titles, collections.abc.Sequence) and isinstance(items, collections.abc.Sequence), 'title and items should be iterable'
     table = PrettyTable(titles); tuple(table.add_row(item) for item in items)
     max_width = shutil.get_terminal_size().columns - terminal_right_space_len
@@ -86,14 +83,17 @@ def printtable(titles, items, terminal_right_space_len=4):
 
 '''ptsizefallback'''
 def ptsizefallback() -> Tuple[int, int]:
-    app = get_app_or_none()
-    if app is not None and getattr(app, "output", None) is not None:
-        try:
-            sz = app.output.get_size()
-            cols, rows = int(sz.columns), int(sz.rows)
-            if cols > 0 and rows > 0: return cols, rows
-        except Exception:
-            pass
+    import sys
+    if "prompt_toolkit.application.current" in sys.modules:
+        get_app_or_none = sys.modules["prompt_toolkit.application.current"].get_app_or_none
+        app = get_app_or_none()
+        if app is not None and getattr(app, "output", None) is not None:
+            try:
+                sz = app.output.get_size()
+                cols, rows = int(sz.columns), int(sz.rows)
+                if cols > 0 and rows > 0: return cols, rows
+            except Exception:
+                pass
     s = shutil.get_terminal_size(fallback=(80, 24))
     return int(s.columns), int(s.lines)
 
@@ -130,6 +130,7 @@ def truncatebydispwidth(text: Any, max_width: int, ellipsis: str = "...") -> str
 
 '''truncatefragmentstocols'''
 def truncatefragmentstocols(fragments: Sequence[Tuple], cols: int) -> List[Tuple]:
+    from prompt_toolkit.formatted_text.utils import get_cwidth
     if (not cols) or (not isinstance(cols, (int, float))) or (cols <= 0): return []
     output_list, used_rows_in_command_line = [], 0
     for style, text, *rest in fragments:
@@ -142,6 +143,7 @@ def truncatefragmentstocols(fragments: Sequence[Tuple], cols: int) -> List[Tuple
 
 '''truncateandpadline'''
 def truncateandpadline(fragments: Sequence[Tuple], cols: int) -> List[Tuple]:
+    from prompt_toolkit.formatted_text.utils import fragment_list_width
     line = truncatefragmentstocols(fragments, cols)
     pad = cols - fragment_list_width(line)
     if pad > 0: return list(line) + [("", " " * pad)]
@@ -150,6 +152,9 @@ def truncateandpadline(fragments: Sequence[Tuple], cols: int) -> List[Tuple]:
 
 '''smarttrunctable'''
 def smarttrunctable(headers: Sequence[Any], rows: Sequence[Sequence[Any]], *, max_col_width: int = 40, min_col_width: int = 4, terminal_right_space_len: int = 2, no_trunc_cols: NoTruncSpec = None, term_width: Optional[int] = None, tablefmt: str = "grid", max_iterations: int = 2000) -> str:
+    import tabulate as tabmod
+    from tabulate import tabulate
+    tabmod.WIDE_CHARS_MODE = True
     headers_s = ["" if h is None else str(h) for h in headers]; rows_s, ncols = [[("" if c is None else str(c)) for c in r] for r in rows], len(headers_s)
     if any(len(r) != ncols for r in rows_s): raise ValueError("All rows must have the same number of columns as headers")
     if term_width is None: term_width = ptsizefallback()[0]
@@ -172,6 +177,13 @@ def smarttrunctable(headers: Sequence[Any], rows: Sequence[Sequence[Any]], *, ma
 
 '''cursorpickintable'''
 def cursorpickintable(headers: Sequence[Any], rows: Sequence[Sequence[Any]], row_ids: Sequence[Any], *, no_trunc_cols: NoTruncSpec = None, terminal_right_space_len: int = 2, normalize_ambiguous: Optional[bool] = None, tablefmt: Optional[str] = None) -> List[Any]:
+    from prompt_toolkit.layout import Layout
+    from prompt_toolkit.application import Application
+    from prompt_toolkit.key_binding import KeyBindings
+    from prompt_toolkit.layout.containers import HSplit, Window
+    from prompt_toolkit.layout.controls import FormattedTextControl
+    from prompt_toolkit.formatted_text import ANSI, to_formatted_text
+    from prompt_toolkit.formatted_text.utils import split_lines
     if len(rows) != len(row_ids): raise ValueError("rows and row_ids length mismatch")
     if any(len(r) != len(headers) for r in rows): raise ValueError("All rows must have same number of columns as headers")
     if normalize_ambiguous is None: normalize_ambiguous = (os.name == "nt")

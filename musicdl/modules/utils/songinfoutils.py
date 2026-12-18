@@ -13,23 +13,28 @@ import base64
 import shutil
 import requests
 import tempfile
+import threading
 from io import BytesIO
 from pathlib import Path
 from .data import SongInfo
-from mutagen.mp3 import MP3
-from tinytag import TinyTag
-from mutagen.asf import ASF
-from .lyric import WhisperLRC
-from mutagen.aiff import AIFF
-from mutagen.wave import WAVE
 from mimetypes import guess_type
 from .logger import LoggerHandle
-from mutagen.mp4 import MP4Cover, MP4
-from mutagen.flac import Picture, FLAC
-from mutagen import File as MutagenFile
-from mutagen.oggvorbis import OggVorbis
-from mutagen.asf import ASFByteArrayAttribute
-from mutagen.id3 import ID3, USLT, APIC, TIT2, TALB, TPE1, PictureType
+from requests.adapters import HTTPAdapter
+
+
+def _get_cover_session() -> requests.Session:
+    tls = getattr(SongInfoUtils, "_cover_tls", None)
+    if tls is None:
+        tls = threading.local()
+        SongInfoUtils._cover_tls = tls
+    sess = getattr(tls, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        tls.session = sess
+    return sess
 
 
 '''SongInfoUtils'''
@@ -37,6 +42,7 @@ class SongInfoUtils:
     '''supplsonginfothensavelyricsthenwritetags'''
     @staticmethod
     def supplsonginfothensavelyricsthenwritetags(song_info: SongInfo, logger_handle: LoggerHandle, disable_print: bool, auto_save_lyrics_then_write_tags: bool = True, enable_whisperlrc: bool = False) -> SongInfo:
+        from tinytag import TinyTag
         # correct file size
         song_info.file_size_bytes = (path := Path(song_info.save_path)).stat().st_size
         song_info.file_size = SongInfoUtils.byte2mb(size=song_info.file_size_bytes)
@@ -50,6 +56,7 @@ class SongInfoUtils:
         song_info.codec = (tag.codec if tag and getattr(tag, "codec", None) else (tag.extra.get("codec") or tag.extra.get("mime-type")) if tag and getattr(tag, "extra", None) else song_info.codec)
         # supplement lyric if set
         if ((os.environ.get('ENABLE_WHISPERLRC', 'False').lower() == 'true') or enable_whisperlrc) and ((not song_info.lyric) or (song_info.lyric in {'NULL', 'null', 'None', 'none'})):
+            from .lyric import WhisperLRC
             song_info.raw_data['lyric'] = WhisperLRC(model_size_or_path='small').fromfilepath(str(path)); song_info.lyric = song_info.raw_data['lyric']['lyric']
         # write tags to audio file
         if auto_save_lyrics_then_write_tags:
@@ -59,15 +66,20 @@ class SongInfoUtils:
         return song_info
     '''savelyricsthenwritetagstoaudio'''
     @staticmethod
-    def savelyricsthenwritetagstoaudio(song_info: SongInfo, overwrite: bool = False, *, timeout: int = 15) -> dict:
+    def savelyricsthenwritetagstoaudio(song_info: SongInfo, overwrite: bool = False, *, timeout: int = 10) -> dict:
         lyrics_text = SongInfoUtils.normalizetext(getattr(song_info, "lyric", None)); title = SongInfoUtils.normalizetext(getattr(song_info, "song_name", None))
         album = SongInfoUtils.normalizetext(getattr(song_info, "album", None)); artists = SongInfoUtils.normalizetext(getattr(song_info, "singers", None))
         cover_source = SongInfoUtils.normalizetext(getattr(song_info, "cover_url", None)); audio_path = Path(song_info.save_path)
         results = {"lyrics_embedded": False, "basic_tags_embedded": False, "cover_embedded": False, "lrc_saved": False}
         if lyrics_text: results["lrc_saved"] = SongInfoUtils.savelrctofile(audio_path, lyrics_text, overwrite=overwrite)
-        if lyrics_text: results["lyrics_embedded"] = SongInfoUtils.safeeditaudio(audio_path=audio_path, editor=SongInfoUtils.embedlyrics, overwrite=overwrite, lyrics_text=lyrics_text)
-        if title or album or artists: results["basic_tags_embedded"] = SongInfoUtils.safeeditaudio(audio_path=audio_path, editor=SongInfoUtils.embedbasictags, overwrite=overwrite, title=title, album=album, artists=artists)
-        if cover_source and SongInfoUtils.lookslikecoversource(cover_source): results["cover_embedded"] = SongInfoUtils.safeeditaudio(audio_path=audio_path, editor=SongInfoUtils.embedcover, overwrite=overwrite, cover_source=cover_source, timeout=timeout)
+        cover_bytes, cover_mime = None, None
+        if cover_source and SongInfoUtils.lookslikecoversource(cover_source):
+            try: cover_bytes, cover_mime = SongInfoUtils.loadimagebytesandmime(cover_source, timeout=timeout)
+            except Exception: cover_bytes, cover_mime = None, None
+        if lyrics_text or title or album or artists or cover_bytes:
+            edit_status = {"lyrics_embedded": False, "basic_tags_embedded": False, "cover_embedded": False}
+            if SongInfoUtils.safeeditaudio(audio_path=audio_path, editor=SongInfoUtils.embedalltags, overwrite=overwrite, lyrics_text=lyrics_text, title=title, album=album, artists=artists, cover_bytes=cover_bytes, cover_mime=cover_mime, status_out=edit_status):
+                results.update(edit_status)
         return results
     '''savelrctofile'''
     @staticmethod
@@ -85,7 +97,6 @@ class SongInfoUtils:
             if not bool(editor(temp_path, **editor_kwargs)): return False
             if not SongInfoUtils.audioreadable(temp_path): return False
             backup_path.unlink(missing_ok=True); os.replace(audio_path, backup_path); os.replace(temp_path, audio_path)
-            if not SongInfoUtils.audioreadable(audio_path): os.replace(backup_path, audio_path); return False
             backup_path.unlink(missing_ok=True); return True
         except Exception:
             if (not audio_path.exists()) and backup_path.exists():
@@ -94,12 +105,86 @@ class SongInfoUtils:
             return False
         finally:
             temp_path.unlink(missing_ok=True)
+    '''embedalltags'''
+    @staticmethod
+    def embedalltags(audio_path: Path, *, overwrite: bool, lyrics_text: str | None = None, title: str | None = None, album: str | None = None, artists: str | list[str] | None = None, cover_bytes: bytes | None = None, cover_mime: str | None = None, status_out: dict | None = None) -> bool:
+        from mutagen import File as MutagenFile
+        from mutagen.mp4 import MP4Cover
+        from mutagen.flac import Picture
+        from mutagen.asf import ASFByteArrayAttribute
+        from mutagen.id3 import USLT, APIC, TIT2, TALB, TPE1, PictureType
+        if (audio := MutagenFile(audio_path)) is None: return False
+        cls = audio.__class__.__name__
+        clean_lyrics = (lyrics_text or "").replace("\r\n", "\n").strip() if lyrics_text else ""
+        lyrics_done = basic_done = cover_done = False
+        # MP3 (single ID3 load + save)
+        if cls == "MP3":
+            id3 = SongInfoUtils.loadorcreateid3(audio_path)
+            if clean_lyrics and (overwrite or not any(str(k).startswith("USLT") for k in id3.keys())):
+                if overwrite: id3.delall("USLT")
+                id3.add(USLT(encoding=3, lang="eng", desc="Lyrics", text=clean_lyrics))
+                lyrics_done = True
+            if title and (overwrite or not id3.getall("TIT2")): id3.setall("TIT2", [TIT2(encoding=3, text=title)]); basic_done = True
+            if album and (overwrite or not id3.getall("TALB")): id3.setall("TALB", [TALB(encoding=3, text=album)]); basic_done = True
+            if artists and (overwrite or not id3.getall("TPE1")): id3.setall("TPE1", [TPE1(encoding=3, text=artists)]); basic_done = True
+            if cover_bytes and cover_mime and (overwrite or not any(str(k).startswith("APIC") for k in id3.keys())):
+                if overwrite: id3.delall("APIC")
+                id3.add(APIC(encoding=3, mime=cover_mime, type=3, desc="Cover", data=cover_bytes))
+                cover_done = True
+            if lyrics_done or basic_done or cover_done: id3.save(audio_path, v2_version=3)
+        # MP4 / M4A
+        elif cls == "MP4":
+            tags = SongInfoUtils.safegeteditabletags(audio=audio)
+            if clean_lyrics and (overwrite or not tags.get("\xa9lyr")): tags["\xa9lyr"] = [clean_lyrics]; lyrics_done = True
+            if title and (overwrite or not tags.get("\xa9nam")): tags["\xa9nam"] = [title]; basic_done = True
+            if album and (overwrite or not tags.get("\xa9alb")): tags["\xa9alb"] = [album]; basic_done = True
+            if artists and (overwrite or not tags.get("\xa9ART")): tags["\xa9ART"] = artists if isinstance(artists, list) else [artists]; basic_done = True
+            if cover_bytes and cover_mime in {"image/jpeg", "image/png"} and (overwrite or not tags.get("covr")):
+                image_format = MP4Cover.FORMAT_PNG if cover_mime == "image/png" else MP4Cover.FORMAT_JPEG
+                tags["covr"] = [MP4Cover(cover_bytes, imageformat=image_format)]; cover_done = True
+            if lyrics_done or basic_done or cover_done: audio.tags = tags; audio.save()
+        # FLAC / OGG / OPUS
+        elif cls in {"FLAC", "OggVorbis", "OggOpus", "OggSpeex", "OggTheora"}:
+            tags = SongInfoUtils.safegeteditabletags(audio=audio)
+            if clean_lyrics and (overwrite or not bool(tags.get("LYRICS"))): tags["LYRICS"] = [clean_lyrics]; lyrics_done = True
+            if title and (overwrite or not tags.get("TITLE")): tags["TITLE"] = [title]; basic_done = True
+            if album and (overwrite or not tags.get("ALBUM")): tags["ALBUM"] = [album]; basic_done = True
+            if artists and (overwrite or not tags.get("ARTIST")): tags["ARTIST"] = artists if isinstance(artists, list) else [artists]; basic_done = True
+            if cover_bytes and cover_mime:
+                if cls == "FLAC":
+                    if overwrite or not bool(getattr(audio, "pictures", [])):
+                        picture = Picture(); picture.type = 3; picture.mime = cover_mime; picture.desc = "Cover"; picture.data = cover_bytes
+                        if overwrite: audio.clear_pictures()
+                        audio.add_picture(picture); cover_done = True
+                else:
+                    if overwrite or not tags.get("METADATA_BLOCK_PICTURE"):
+                        picture = Picture(); picture.type = 3; picture.mime = cover_mime; picture.desc = "Cover"; picture.data = cover_bytes
+                        tags["METADATA_BLOCK_PICTURE"] = [base64.b64encode(picture.write()).decode("ascii")]; cover_done = True
+            if lyrics_done or basic_done or cover_done: audio.tags = tags; audio.save()
+        # ASF / WMA
+        elif cls == "ASF":
+            tags = SongInfoUtils.safegeteditabletags(audio=audio)
+            if clean_lyrics and (overwrite or not tags.get("WM/Lyrics")): tags["WM/Lyrics"] = [clean_lyrics]; lyrics_done = True
+            if title and (overwrite or not tags.get("Title")): tags["Title"] = [title]; basic_done = True
+            if album and (overwrite or not tags.get("WM/AlbumTitle")): tags["WM/AlbumTitle"] = [album]; basic_done = True
+            if artists and (overwrite or not tags.get("Author")): tags["Author"] = artists if isinstance(artists, list) else [artists]; basic_done = True
+            if cover_bytes and cover_mime and (overwrite or not tags.get("WM/Picture")):
+                pic_bytes = struct.pack("<BI", int(PictureType.COVER_FRONT), len(cover_bytes)) + cover_mime.encode("utf-16le") + b"\x00\x00" + "Cover".encode("utf-16le") + b"\x00\x00" + cover_bytes
+                tags["WM/Picture"] = [ASFByteArrayAttribute(pic_bytes)]; cover_done = True
+            if lyrics_done or basic_done or cover_done: audio.tags = tags; audio.save()
+        if status_out is not None:
+            status_out["lyrics_embedded"] = lyrics_done
+            status_out["basic_tags_embedded"] = basic_done
+            status_out["cover_embedded"] = cover_done
+        return bool(lyrics_done or basic_done or cover_done)
     '''embedlyrics'''
     @staticmethod
     def embedlyrics(audio_path: Path, *, overwrite: bool, lyrics_text: str) -> bool:
+        from mutagen import File as MutagenFile
+        from mutagen.id3 import USLT
         # init
         if ((audio := MutagenFile(audio_path)) is None) or (not (text := (lyrics_text or "").replace("\r\n", "\n").strip())): return False
-        cls = audio.__class__.__name__; audio: FLAC | MP3 = audio
+        cls = audio.__class__.__name__
         # MP3
         if cls == "MP3":
             id3 = SongInfoUtils.loadorcreateid3(audio_path)
@@ -128,9 +213,11 @@ class SongInfoUtils:
     '''embedbasictags'''
     @staticmethod
     def embedbasictags(audio_path: Path, *, overwrite: bool, title: str | None, album: str | None, artists: list[str] | None) -> bool:
+        from mutagen import File as MutagenFile
+        from mutagen.id3 import TIT2, TALB, TPE1
         # init
         if (audio := MutagenFile(audio_path)) is None: return False
-        cls = audio.__class__.__name__; changed = False; audio: FLAC | MP3 = audio
+        cls = audio.__class__.__name__; changed = False
         # MP3
         if cls == "MP3":
             id3 = SongInfoUtils.loadorcreateid3(audio_path)
@@ -164,9 +251,14 @@ class SongInfoUtils:
     '''embedcover'''
     @staticmethod
     def embedcover(audio_path: Path, *, overwrite: bool, cover_source: str, timeout: int = 15) -> bool:
+        from mutagen import File as MutagenFile
+        from mutagen.mp4 import MP4Cover
+        from mutagen.flac import Picture
+        from mutagen.asf import ASFByteArrayAttribute
+        from mutagen.id3 import APIC, PictureType
         # init
         if (audio := MutagenFile(audio_path)) is None: return False
-        cls = audio.__class__.__name__; audio: FLAC | MP3 = audio
+        cls = audio.__class__.__name__
         cover_bytes, mime = SongInfoUtils.loadimagebytesandmime(cover_source, timeout=timeout)
         # MP3
         if cls == "MP3":
@@ -209,7 +301,7 @@ class SongInfoUtils:
         # local path judgement
         if not cover_str.startswith("http"): cover_path = Path(cover_str); data = cover_path.read_bytes(); mime = (guess_type(str(cover_path))[0] or "image/jpeg").split(";", 1)[0].lower(); return data, mime
         # url judgement
-        (resp := requests.get(cover_str, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True)).raise_for_status()
+        (resp := _get_cover_session().get(cover_str, timeout=timeout, headers={"User-Agent": "Mozilla/5.0"}, allow_redirects=True)).raise_for_status()
         content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
         mime = (content_type or (guess_type(cover_str)[0] or "image/jpeg")).split(";", 1)[0].lower()
         # minimal signature fallback
@@ -231,6 +323,8 @@ class SongInfoUtils:
     '''audioreadable'''
     @staticmethod
     def audioreadable(audio_path: Path) -> bool:
+        from mutagen import File as MutagenFile
+        from tinytag import TinyTag
         try:
             if not audio_path.exists() or audio_path.stat().st_size <= 0: return False
             if (audio := MutagenFile(audio_path)) is None or getattr(audio, "info", None) is None: return False
@@ -251,16 +345,17 @@ class SongInfoUtils:
         finally: temp_path.unlink(missing_ok=True)
     '''loadorcreateid3'''
     @staticmethod
-    def loadorcreateid3(audio_path: Path) -> ID3:
+    def loadorcreateid3(audio_path: Path):
+        from mutagen.id3 import ID3
         try: return ID3(audio_path)
         except Exception: return ID3()
     '''safegeteditabletags'''
     @staticmethod
-    def safegeteditabletags(audio: FLAC | MP3):
+    def safegeteditabletags(audio):
         if (tags := getattr(audio, "tags", None)) is not None: return tags
         try: audio.add_tags()
         except Exception: pass
-        return getattr(audio, "tags", None) or {}
+        return tags if (tags := getattr(audio, "tags", None)) is not None else {}
     '''estimatedurationwithfilesizebr'''
     @staticmethod
     def estimatedurationwithfilesizebr(file_size_bytes: int, br_kbps: float, return_seconds: bool = False) -> str:
@@ -271,8 +366,9 @@ class SongInfoUtils:
     '''estimatedurationwithfilelink'''
     @staticmethod
     def estimatedurationwithfilelink(filelink: str = '', headers: dict = None, request_overrides: dict = None):
+        from mutagen import File as MutagenFile
         headers, request_overrides = dict(headers or {}), dict(request_overrides or {})
-        try: (resp := requests.get(filelink, headers=headers, timeout=10, **request_overrides)).raise_for_status(); audio: FLAC = MutagenFile(BytesIO(resp.content)); return int(getattr(audio.info, "length", 0))
+        try: (resp := _get_cover_session().get(filelink, headers=headers, timeout=10, **request_overrides)).raise_for_status(); audio = MutagenFile(BytesIO(resp.content)); return int(getattr(audio.info, "length", 0))
         except Exception: return 0
     '''seconds2hms'''
     @staticmethod
@@ -294,6 +390,14 @@ class SongInfoUtils:
     '''naiveguessextfromaudiobytes'''
     @staticmethod
     def naiveguessextfromaudiobytes(content: bytes):
+        from mutagen import File as MutagenFile
+        from mutagen.mp3 import MP3
+        from mutagen.flac import FLAC
+        from mutagen.mp4 import MP4
+        from mutagen.oggvorbis import OggVorbis
+        from mutagen.wave import WAVE
+        from mutagen.aiff import AIFF
+        from mutagen.asf import ASF
         if (audio := MutagenFile(BytesIO(content))) is None: return None
         AUDIO_EXTENSIONS = {MP3: "mp3", FLAC: "flac", MP4: "m4a", OggVorbis: "ogg", WAVE: "wav", AIFF: "aiff", ASF: "wma"}
         for cls, ext in AUDIO_EXTENSIONS.items():
@@ -302,6 +406,7 @@ class SongInfoUtils:
     '''naiveguessdurationfromaudiobytes'''
     @staticmethod
     def naiveguessdurationfromaudiobytes(content: bytes):
-        audio: FLAC = MutagenFile(BytesIO(content))
+        from mutagen import File as MutagenFile
+        audio = MutagenFile(BytesIO(content))
         duration_in_secs = audio.info.length if audio and audio.info and hasattr(audio.info, 'length') else None
         return duration_in_secs

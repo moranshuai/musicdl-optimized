@@ -9,13 +9,12 @@ WeChat Official Account (微信公众号):
 import sys
 import copy
 import click
-import json_repair
 from threading import Lock
 from itertools import chain
 from contextlib import suppress
 from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
-from rich.progress import Progress, TextColumn, BarColumn, TimeRemainingColumn, MofNCompleteColumn
+from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TransferSpeedColumn, TimeRemainingColumn, MofNCompleteColumn
 if __name__ == '__main__':
     from __init__ import __version__
     from modules import BuildMusicClient, LoggerHandle, MusicClientBuilder, SongInfo, BaseMusicClient, smarttrunctable, colorize, printfullline, cursorpickintable
@@ -117,8 +116,32 @@ class MusicClient():
         classified_song_infos: dict[str, list[SongInfo]] = {}; downloaded_song_infos: list[SongInfo] = []
         song_infos: list[SongInfo] = song_infos if isinstance(song_infos, list) else list(chain.from_iterable(song_infos.values()))
         for song_info in song_infos: classified_song_infos.setdefault(song_info.source, []).append(song_info)
-        for source, source_song_infos in classified_song_infos.items():
-            downloaded_song_infos.extend(self.music_clients[source].download(song_infos=source_song_infos, num_threadings=self.clients_threadings[source], request_overrides=self.requests_overrides[source]))
+        if not classified_song_infos: return downloaded_song_infos
+        if len(classified_song_infos) == 1:
+            source, source_song_infos = next(iter(classified_song_infos.items()))
+            if source in self.music_clients:
+                downloaded_song_infos.extend(self.music_clients[source].download(song_infos=source_song_infos, num_threadings=self.clients_threadings[source], request_overrides=self.requests_overrides[source]))
+            return downloaded_song_infos
+        if __name__ == '__main__': from modules.sources.base import AudioAwareColumn
+        else: from .modules.sources.base import AudioAwareColumn
+        max_workers, main_progress_lock = min(len(classified_song_infos), 10), Lock()
+        columns = [SpinnerColumn(), TextColumn("{task.description}"), BarColumn(bar_width=None), TaskProgressColumn(), AudioAwareColumn(), TransferSpeedColumn(), TimeRemainingColumn()]
+        with Progress(*columns, refresh_per_second=20, expand=True) as main_process_context:
+            main_progress_id = main_process_context.add_task("Download From Sources >>> Completed (0/0) SongInfos", total=0, kind='overall')
+            def download_func(item):
+                source, source_song_infos = item
+                if source not in self.music_clients: return []
+                try:
+                    return self.music_clients[source].download(
+                        song_infos=source_song_infos, num_threadings=self.clients_threadings[source], request_overrides=self.requests_overrides[source],
+                        main_process_context=main_process_context, main_progress_id=main_progress_id, main_progress_lock=main_progress_lock,
+                    )
+                except Exception as err:
+                    self.logger_handle.error(f'MusicClient.{source}.download >>> (Error: {err})')
+                    return []
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                for res in ex.map(download_func, classified_song_infos.items()):
+                    downloaded_song_infos.extend(res)
         return downloaded_song_infos
     '''parseplaylist'''
     def parseplaylist(self, playlist_url: str) -> list[SongInfo]:
@@ -156,7 +179,10 @@ def MusicClientCMD(keyword: str, playlist_url: str, music_sources: str, init_mus
     # parse playlist url
     assert keyword is None or playlist_url is None, '"playlist_url" and "keyword" could not be set simultaneously'
     # load json string
-    safe_load_func = lambda s: (json_repair.loads(s) or {}) if s else {}
+    def safe_load_func(s):
+        if not s: return {}
+        import json_repair
+        return json_repair.loads(s) or {}
     init_music_clients_cfg = safe_load_func(init_music_clients_cfg); requests_overrides = safe_load_func(requests_overrides)
     clients_threadings = safe_load_func(clients_threadings); search_rules = safe_load_func(search_rules)
     # instance music client

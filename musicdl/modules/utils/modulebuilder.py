@@ -7,6 +7,7 @@ WeChat Official Account (微信公众号):
     Charles的皮卡丘
 '''
 import copy
+import importlib
 import collections
 
 
@@ -19,25 +20,35 @@ class BaseModuleBuilder():
         if requires_renew_modules is not None and isinstance(requires_renew_modules, (dict, collections.OrderedDict)):
             for name, module in requires_renew_modules.items(): self.renew(name, module)
         self.validate()
+    '''_resolve'''
+    def _resolve(self, name):
+        entry = self.REGISTERED_MODULES[name]
+        if callable(entry): return entry
+        if isinstance(entry, tuple) and len(entry) == 2:
+            mod_path, attr_name = entry
+            cls = getattr(importlib.import_module(mod_path), attr_name)
+            self.REGISTERED_MODULES[name] = cls
+            return cls
+        raise TypeError(f'Invalid registered module spec for {name}: {entry!r}')
     '''build'''
     def build(self, module_cfg: dict):
         module_type = (module_cfg := copy.deepcopy(module_cfg)).pop('type')
-        module = self.REGISTERED_MODULES[module_type](**module_cfg)
+        module = self._resolve(module_type)(**module_cfg)
         return module
     '''register'''
     def register(self, name, module):
-        assert callable(module)
+        assert callable(module) or (isinstance(module, tuple) and len(module) == 2)
         assert name not in self.REGISTERED_MODULES
         self.REGISTERED_MODULES[name] = module
     '''renew'''
     def renew(self, name, module):
-        assert callable(module)
+        assert callable(module) or (isinstance(module, tuple) and len(module) == 2)
         assert name in self.REGISTERED_MODULES
         self.REGISTERED_MODULES[name] = module
     '''validate'''
     def validate(self):
         for _, module in self.REGISTERED_MODULES.items():
-            assert callable(module)
+            assert callable(module) or (isinstance(module, tuple) and len(module) == 2)
     '''delete'''
     def delete(self, name):
         assert name in self.REGISTERED_MODULES
@@ -45,13 +56,13 @@ class BaseModuleBuilder():
     '''pop'''
     def pop(self, name):
         assert name in self.REGISTERED_MODULES
-        module = self.REGISTERED_MODULES.pop(name)
+        module = self._resolve(name)
+        del self.REGISTERED_MODULES[name]
         return module
     '''get'''
     def get(self, name):
         assert name in self.REGISTERED_MODULES
-        module = self.REGISTERED_MODULES.get(name)
-        return module
+        return self._resolve(name)
     '''items'''
     def items(self):
         return self.REGISTERED_MODULES.items()

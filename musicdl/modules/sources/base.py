@@ -12,18 +12,21 @@ import copy
 import random
 import pickle
 import requests
+import threading
 from pathlib import Path
 from threading import Lock
 from rich.text import Text
 from itertools import chain
 from datetime import datetime
 from collections import defaultdict
-from fake_useragent import UserAgent
+from requests.adapters import HTTPAdapter
 from pathvalidate import sanitize_filepath
 from typing import TYPE_CHECKING, TypedDict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn, MofNCompleteColumn, ProgressColumn, Task
-from ..utils import LoggerHandle, AudioLinkTester, SongInfo, SongInfoUtils, HLSDownloader, IOUtils, usedownloadheaderscookies, usesearchheaderscookies, useparseheaderscookies, cookies2dict, cookies2string, optionalimport, optionalimportfrom
+from ..utils import LoggerHandle, AudioLinkTester, SongInfo, SongInfoUtils, IOUtils, usedownloadheaderscookies, usesearchheaderscookies, useparseheaderscookies, cookies2dict, cookies2string, optionalimport, optionalimportfrom
+
+DEFAULT_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
 
 
 '''BaseMusicClientKwargs'''
@@ -46,6 +49,7 @@ class BaseMusicClientKwargs(TypedDict, total=False):
     strict_limit_search_size_per_page: bool
     search_size_per_page: int
     quark_parser_config: dict
+    default_timeout: tuple[float, float] | float
 
 
 '''AudioAwareColumn'''
@@ -64,35 +68,44 @@ class AudioAwareColumn(ProgressColumn):
 '''BaseMusicClient'''
 class BaseMusicClient():
     source = 'BaseMusicClient'
+    _ua_provider = None
+    _ua_lock = Lock()
+    _cc_impersonates_cache = None
     def __init__(self, search_size_per_source: int = 5, auto_set_proxies: bool = False, random_update_ua: bool = False, enable_search_curl_cffi: bool = False, enable_parse_curl_cffi: bool = False, enable_download_curl_cffi: bool = False, maintain_session: bool = False, logger_handle: LoggerHandle = None, disable_print: bool = False, work_dir: str = 'musicdl_outputs', 
-                 max_retries: int = 3, freeproxy_settings: dict = None, default_search_cookies: dict | str = None, default_download_cookies: dict | str = None, default_parse_cookies: dict | str = None, strict_limit_search_size_per_page: bool = True, search_size_per_page: int = 10, quark_parser_config: dict = None):
+                 max_retries: int = 3, freeproxy_settings: dict = None, default_search_cookies: dict | str = None, default_download_cookies: dict | str = None, default_parse_cookies: dict | str = None, strict_limit_search_size_per_page: bool = True, search_size_per_page: int = 10, quark_parser_config: dict = None, default_timeout: tuple[float, float] | float = (3, 8)):
         # set up work dir
         IOUtils.touchdir(work_dir)
         # search size
         self.search_size_per_source = search_size_per_source
         self.search_size_per_page = min(search_size_per_source, search_size_per_page)
         self.strict_limit_search_size_per_page = strict_limit_search_size_per_page
-        # pyfreeproxy
+        self._search_num_threadings = 5
+        # pyfreeproxy (only import when auto_set_proxies is enabled)
         self.auto_set_proxies = auto_set_proxies
         self.freeproxy_settings = dict(freeproxy_settings or {})
-        freeproxy = optionalimportfrom('freeproxy', 'freeproxy')
-        if TYPE_CHECKING: from freeproxy import freeproxy as freeproxy
-        (default_freeproxy_settings := dict(disable_print=True, proxy_sources=['ProxiflyProxiedSession'], max_tries=20, init_proxied_session_cfg={})).update(self.freeproxy_settings)
-        self.proxied_session_client = freeproxy.ProxiedSessionClient(**default_freeproxy_settings) if auto_set_proxies else None
+        if auto_set_proxies:
+            freeproxy = optionalimportfrom('freeproxy', 'freeproxy')
+            if TYPE_CHECKING: from freeproxy import freeproxy as freeproxy
+            (default_freeproxy_settings := dict(disable_print=True, proxy_sources=['ProxiflyProxiedSession'], max_tries=20, init_proxied_session_cfg={})).update(self.freeproxy_settings)
+            self.proxied_session_client = freeproxy.ProxiedSessionClient(**default_freeproxy_settings)
+        else:
+            self.proxied_session_client = None
         # logger handle
         self.disable_print = disable_print
         self.logger_handle = logger_handle if logger_handle else LoggerHandle()
         # work dir
         self.work_dir = work_dir
-        # whether maintain session
+        # whether maintain session cookies across requests (TCP connection pool is always reused per-thread)
         self.maintain_session = maintain_session
-        # max http request retries
+        # max http request retries & default timeout
         self.max_retries = max(max_retries, 1)
-        # headers and ua trick
+        self.default_timeout = default_timeout
+        # headers and ua trick (avoid eager fake_useragent instantiation when unused)
         self.random_update_ua = random_update_ua
-        self.default_search_headers = {'User-Agent': UserAgent().random}
-        self.default_download_headers = {'User-Agent': UserAgent().random}
-        self.default_parse_headers = {'User-Agent': UserAgent().random}
+        init_ua = self._getrandomua() if random_update_ua else DEFAULT_USER_AGENT
+        self.default_search_headers = {'User-Agent': init_ua}
+        self.default_download_headers = {'User-Agent': init_ua}
+        self.default_parse_headers = {'User-Agent': init_ua}
         self.default_headers = self.default_search_headers
         # cookies
         self.default_search_cookies = cookies2dict(default_search_cookies)
@@ -109,24 +122,94 @@ class BaseMusicClient():
         self.quark_parser_config = quark_parser_config or {}
         self.quark_default_download_headers = {'user-agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/94.0.4606.71 Safari/537.36 Core/1.94.225.400 QQBrowser/12.2.5544.400', 'origin': 'https://pan.quark.cn', 'referer': 'https://pan.quark.cn/', 'accept-language': 'zh-CN,zh;q=0.9', 'cookie': cookies2string(self.quark_parser_config.get('cookies'))}
         self.quark_default_download_cookies = {} # placeholder for future potential changes in quark, useless now
-        # init requests.Session
+        # thread-local pooled sessions
+        self._tls = threading.local()
+        self.audio_link_tester = None
+        self.quark_audio_link_tester = None
         self._initsession()
+    '''_getrandomua'''
+    @classmethod
+    def _getrandomua(cls) -> str:
+        if cls._ua_provider is None:
+            with cls._ua_lock:
+                if cls._ua_provider is None:
+                    from fake_useragent import UserAgent
+                    cls._ua_provider = UserAgent()
+        return cls._ua_provider.random
+    '''_buildpooledsession'''
+    @staticmethod
+    def _buildpooledsession(pool_size: int = 32) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        return sess
+    @property
+    def session(self):
+        want_cffi = bool(self.enable_curl_cffi)
+        sess = getattr(self._tls, 'session', None)
+        sess_is_cffi = getattr(self._tls, 'session_is_cffi', None)
+        if sess is None or sess_is_cffi != want_cffi:
+            if want_cffi:
+                curl_cffi = optionalimport('curl_cffi')
+                if TYPE_CHECKING: import curl_cffi as curl_cffi
+                sess = curl_cffi.requests.Session()
+            else:
+                sess = self._buildpooledsession()
+            self._tls.session = sess
+            self._tls.session_is_cffi = want_cffi
+        if want_cffi:
+            sess.headers = self.default_headers
+        else:
+            hdrs = requests.utils.default_headers()
+            hdrs.update(self.default_headers or {})
+            sess.headers = hdrs
+        return sess
+    @session.setter
+    def session(self, value):
+        self._tls.session = value
+        self._tls.session_is_cffi = bool(self.enable_curl_cffi)
+    @property
+    def http_session(self) -> requests.Session:
+        sess = getattr(self._tls, 'http_session', None)
+        if sess is None:
+            sess = self._buildpooledsession()
+            self._tls.http_session = sess
+        return sess
     '''_listccimpersonates'''
     def _listccimpersonates(self):
+        if BaseMusicClient._cc_impersonates_cache is not None: return BaseMusicClient._cc_impersonates_cache
         curl_cffi = optionalimport('curl_cffi')
         root = Path(curl_cffi.__file__).resolve().parent
         exts = {".py", ".so", ".pyd", ".dll", ".dylib"}
         pat = re.compile(rb"\b(?:chrome|edge|safari|firefox|tor)(?:\d+[a-z_]*|_android|_ios)?\b")
-        return sorted({m.decode("utf-8", "ignore") for p in root.rglob("*") if p.suffix in exts for m in pat.findall(p.read_bytes())})
+        BaseMusicClient._cc_impersonates_cache = sorted({m.decode("utf-8", "ignore") for p in root.rglob("*") if p.suffix in exts for m in pat.findall(p.read_bytes())})
+        return BaseMusicClient._cc_impersonates_cache
     '''_initsession'''
     def _initsession(self):
-        if self.maintain_session and getattr(self, 'session', None) and getattr(self, 'audio_link_tester', None) and getattr(self, 'quark_audio_link_tester', None): self.session.headers = self.default_headers; return
-        curl_cffi = optionalimport('curl_cffi')
-        if TYPE_CHECKING: import curl_cffi as curl_cffi
-        self.session = requests.Session() if not self.enable_curl_cffi else curl_cffi.requests.Session()
-        self.session.headers = self.default_headers
-        self.audio_link_tester = AudioLinkTester(headers=copy.deepcopy(self.default_download_headers), cookies=copy.deepcopy(self.default_download_cookies))
-        self.quark_audio_link_tester = AudioLinkTester(headers=copy.deepcopy(self.quark_default_download_headers), cookies=copy.deepcopy(self.quark_default_download_cookies))
+        # Update thread-local session headers without destroying pooled connections
+        sess = getattr(self._tls, 'session', None)
+        if sess is not None and getattr(self._tls, 'session_is_cffi', None) == bool(self.enable_curl_cffi):
+            if self.enable_curl_cffi:
+                sess.headers = self.default_headers
+            else:
+                hdrs = requests.utils.default_headers()
+                hdrs.update(self.default_headers or {})
+                sess.headers = hdrs
+        # Keep AudioLinkTester instances alive and simply sync headers/cookies so their connection pools survive
+        if self.audio_link_tester is None:
+            self.audio_link_tester = AudioLinkTester(headers=dict(self.default_download_headers), cookies=dict(self.default_download_cookies))
+        else:
+            self.audio_link_tester.headers = {'Accept': '*/*', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', **dict(self.default_download_headers or {})}
+            self.audio_link_tester.cookies = dict(self.default_download_cookies or {})
+        if self.quark_audio_link_tester is None:
+            self.quark_audio_link_tester = AudioLinkTester(headers=dict(self.quark_default_download_headers), cookies=dict(self.quark_default_download_cookies))
+        else:
+            self.quark_audio_link_tester.headers = {'Accept': '*/*', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36', **dict(self.quark_default_download_headers or {})}
+            self.quark_audio_link_tester.cookies = dict(self.quark_default_download_cookies or {})
+    '''_supplementsongbeforetag'''
+    def _supplementsongbeforetag(self, song_info: SongInfo, request_overrides: dict = None) -> SongInfo:
+        return song_info
     '''_constructsearchurls'''
     def _constructsearchurls(self, keyword: str, rule: dict = None, request_overrides: dict = None) -> list:
         raise NotImplementedError('not to be implemented')
@@ -151,6 +234,7 @@ class BaseMusicClient():
     def search(self, keyword: str, num_threadings: int = 5, request_overrides: dict = None, rule: dict = None, main_process_context: Progress = None, main_progress_id: int = None, main_progress_lock: Lock = None) -> list[SongInfo]:
         # logging
         self.logger_handle.info(f'Start to search music files using {self.source}.', disable_print=self.disable_print)
+        self._search_num_threadings = max(1, int(num_threadings or 5))
         # construct search urls
         search_urls = self._constructsearchurls(keyword=keyword, rule=dict(rule or {}), request_overrides=(request_overrides := dict(request_overrides or {})))
         # multi threadings for searching music files
@@ -164,7 +248,7 @@ class BaseMusicClient():
                 main_process_context.update(main_progress_id, total=cur_total + len(search_urls))
                 main_process_context.update(main_progress_id, description=f"Search From Sources >>> Completed ({int(main_process_context.tasks[main_progress_id].completed)}/{cur_total + len(search_urls)}) Search URLs")
         submitted_tasks = []; song_infos: dict[str, list[SongInfo]] = {}
-        with ThreadPoolExecutor(max_workers=num_threadings) as pool:
+        with ThreadPoolExecutor(max_workers=min(max(1, len(search_urls)), self._search_num_threadings)) as pool:
             for search_url_idx, search_url in enumerate(search_urls): song_infos[str(search_url_idx)] = []; submitted_tasks.append(pool.submit(self._search, keyword, search_url, request_overrides, song_infos[str(search_url_idx)], main_process_context))
             for future in as_completed(submitted_tasks):
                 future.result()
@@ -195,8 +279,10 @@ class BaseMusicClient():
         # hls
         if song_info.protocol.upper() in {'HLS'}:
             try:
+                from ..utils.hls import HLSDownloader
                 hls_downloader = HLSDownloader(output_dir=song_info.work_dir, proxies=request_overrides.pop('proxies', {}) or self._autosetproxies(), headers=song_info.default_download_headers or request_overrides.pop('headers', {}) or self.default_headers, cookies=song_info.default_download_cookies or request_overrides.pop('cookies', {}) or self.default_cookies, logger_handle=self.logger_handle, verify_tls=request_overrides.pop('verify', True), timeout=request_overrides.pop('timeout', (10, 30)), disable_print=self.disable_print, request_overrides=request_overrides)
                 hls_downloader.download(song_info.download_url, song_info.save_path, quality='best', keep_temp=False, remux=True, progress=progress, progress_id=song_progress_id)
+                if auto_supplement_song: song_info = self._supplementsongbeforetag(song_info, request_overrides=request_overrides)
                 downloaded_song_infos.append(SongInfoUtils.supplsonginfothensavelyricsthenwritetags(song_info, logger_handle=self.logger_handle, disable_print=self.disable_print) if auto_supplement_song else song_info)
             except Exception as err:
                 progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Error: {err})")
@@ -204,10 +290,11 @@ class BaseMusicClient():
         # http with pre downloaded contents
         elif song_info.protocol.upper() in {'HTTP'} and song_info.downloaded_contents:
             try:
-                progress.update(song_progress_id, total=(total_size := song_info.downloaded_contents.__sizeof__()))
+                progress.update(song_progress_id, total=(total_size := len(song_info.downloaded_contents)))
                 with open(song_info.save_path, "wb") as fp: fp.write(song_info.downloaded_contents)
                 progress.advance(song_progress_id, total_size)
                 progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Success)")
+                if auto_supplement_song: song_info = self._supplementsongbeforetag(song_info, request_overrides=request_overrides)
                 downloaded_song_infos.append(SongInfoUtils.supplsonginfothensavelyricsthenwritetags(song_info, logger_handle=self.logger_handle, disable_print=self.disable_print) if auto_supplement_song else song_info)
             except Exception as err:
                 progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Error: {err})")
@@ -217,8 +304,10 @@ class BaseMusicClient():
             try:
                 if song_info.default_download_headers: request_overrides['headers'] = song_info.default_download_headers
                 if song_info.default_download_cookies: request_overrides['cookies'] = song_info.default_download_cookies
-                try: (resp := self.get(song_info.download_url, stream=True, **request_overrides)).raise_for_status()
-                except Exception: (resp := self.get(song_info.download_url, stream=True, verify=False, **request_overrides)).raise_for_status()
+                dl_kwargs = dict(request_overrides)
+                dl_kwargs.setdefault('timeout', (5, 30))
+                try: (resp := self.get(song_info.download_url, stream=True, **dl_kwargs)).raise_for_status()
+                except Exception: (resp := self.get(song_info.download_url, stream=True, verify=False, **dl_kwargs)).raise_for_status()
                 total_size, chunk_size, downloaded_size = int(float(resp.headers.get("Content-Length", 0) or 0)), song_info.chunk_size, 0
                 progress.update(song_progress_id, total=total_size if total_size > 0 else None)
                 with open(song_info.save_path, "wb") as fp:
@@ -227,7 +316,9 @@ class BaseMusicClient():
                         downloading_text = "%0.2fMB/%0.2fMB" % (downloaded_size / 1024 / 1024, total_size / 1024 / 1024) if total_size > 0 else "%0.2fMB/%0.2fMB" % (downloaded_size / 1024 / 1024, downloaded_size / 1024 / 1024)
                         (total_size == 0) and progress.update(song_progress_id, total=downloaded_size); progress.advance(song_progress_id, len(chunk))
                         progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Downloading: {downloading_text})")
+                resp.close()
                 progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Success)")
+                if auto_supplement_song: song_info = self._supplementsongbeforetag(song_info, request_overrides=request_overrides)
                 downloaded_song_infos.append(SongInfoUtils.supplsonginfothensavelyricsthenwritetags(song_info, logger_handle=self.logger_handle, disable_print=self.disable_print) if auto_supplement_song else song_info)
             except Exception as err:
                 progress.update(song_progress_id, description=f"{self.source}._download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Error: {err})")
@@ -236,20 +327,43 @@ class BaseMusicClient():
         return downloaded_song_infos
     '''download'''
     @usedownloadheaderscookies
-    def download(self, song_infos: list[SongInfo], num_threadings: int = 5, request_overrides: dict = None, auto_supplement_song: bool = True) -> list[SongInfo]:
+    def download(self, song_infos: list[SongInfo], num_threadings: int = 5, request_overrides: dict = None, auto_supplement_song: bool = True, main_process_context: Progress = None, main_progress_id: int = None, main_progress_lock: Lock = None) -> list[SongInfo]:
         # logging
         self.logger_handle.info(f'Start to download music files using {self.source}.', disable_print=self.disable_print)
         song_infos = [song_info for song_info in song_infos if song_info.with_valid_download_url and song_info.ext in AudioLinkTester.VALID_AUDIO_EXTS]
         # multi threadings for downloading music files
-        columns = [SpinnerColumn(), TextColumn("{task.description}"), BarColumn(bar_width=None), TaskProgressColumn(), AudioAwareColumn(), TransferSpeedColumn(), TimeRemainingColumn()]
-        with Progress(*columns, refresh_per_second=20, expand=True) as progress:
-            songs_progress_id, song_progress_ids, submitted_tasks = progress.add_task(f"{self.source}.download >>> Completed (0/{len(song_infos)}) SongInfos", total=len(song_infos), kind='overall'), [], []; downloaded_song_infos: list[SongInfo] = []
-            for _, song_info in enumerate(song_infos):
-                desc = f"{self.source}.download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Preparing)"
-                song_progress_ids.append(progress.add_task(desc, total=None, kind='download'))
-            with ThreadPoolExecutor(max_workers=num_threadings) as pool:
-                for song_progress_id, song_info in zip(song_progress_ids, song_infos): submitted_tasks.append(pool.submit(self._download, song_info, dict(request_overrides or {}), downloaded_song_infos, progress, song_progress_id, auto_supplement_song))
-                for future in as_completed(submitted_tasks): future.result(); progress.advance(songs_progress_id, 1); progress.update(songs_progress_id, description=f"{self.source}.download >>> Completed ({int(progress.tasks[songs_progress_id].completed)}/{len(song_infos)}) SongInfos")
+        owns_progress = main_process_context is None
+        progress_lock = main_progress_lock if main_progress_lock is not None else Lock()
+        if owns_progress:
+            columns = [SpinnerColumn(), TextColumn("{task.description}"), BarColumn(bar_width=None), TaskProgressColumn(), AudioAwareColumn(), TransferSpeedColumn(), TimeRemainingColumn()]
+            progress = Progress(*columns, refresh_per_second=20, expand=True)
+            progress.__enter__()
+        else:
+            progress = main_process_context
+        try:
+            with progress_lock:
+                songs_progress_id = progress.add_task(f"{self.source}.download >>> Completed (0/{len(song_infos)}) SongInfos", total=len(song_infos), kind='overall')
+                song_progress_ids = []
+                for _, song_info in enumerate(song_infos):
+                    desc = f"{self.source}.download >>> {song_info.song_name[:15] + '...' if len(song_info.song_name) > 18 else song_info.song_name[:18]} (Preparing)"
+                    song_progress_ids.append(progress.add_task(desc, total=None, kind='download'))
+                if main_progress_id is not None:
+                    cur_total = int(progress.tasks[main_progress_id].total or 0)
+                    progress.update(main_progress_id, total=cur_total + len(song_infos))
+            submitted_tasks = []; downloaded_song_infos: list[SongInfo] = []
+            with ThreadPoolExecutor(max_workers=max(1, int(num_threadings or 5))) as pool:
+                for song_progress_id, song_info in zip(song_progress_ids, song_infos):
+                    submitted_tasks.append(pool.submit(self._download, song_info, dict(request_overrides or {}), downloaded_song_infos, progress, song_progress_id, auto_supplement_song))
+                for future in as_completed(submitted_tasks):
+                    future.result()
+                    with progress_lock:
+                        progress.advance(songs_progress_id, 1)
+                        progress.update(songs_progress_id, description=f"{self.source}.download >>> Completed ({int(progress.tasks[songs_progress_id].completed)}/{len(song_infos)}) SongInfos")
+                        if main_progress_id is not None:
+                            progress.advance(main_progress_id, 1)
+                            progress.update(main_progress_id, description=f"Download From Sources >>> Completed ({int(progress.tasks[main_progress_id].completed)}/{int(progress.tasks[main_progress_id].total or 0)}) SongInfos")
+        finally:
+            if owns_progress: progress.__exit__(None, None, None)
         # logging and save download results
         work_dir_to_song_info, work_dir_for_logging = defaultdict(list), ', '.join(list(set([str(s.work_dir) for s in downloaded_song_infos])))
         for song_info in downloaded_song_infos:
@@ -273,22 +387,40 @@ class BaseMusicClient():
     def get(self, url, **kwargs):
         if 'cookies' not in kwargs: kwargs['cookies'] = self.default_cookies
         if 'impersonate' not in kwargs and self.enable_curl_cffi: kwargs['impersonate'] = random.choice(self.cc_impersonates)
+        kwargs.setdefault('timeout', self.default_timeout)
+        override_proxies = kwargs.pop('proxies', None)
+        resp = None
         for _ in range(self.max_retries):
-            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
-            proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
-            try: (resp := self.session.get(url, proxies=proxies, **kwargs)).raise_for_status()
-            except Exception as err: self.logger_handle.error(f'{self.source}.get >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue
+            sess = self.session
+            if not self.maintain_session:
+                sess.cookies.clear()
+                if self.random_update_ua:
+                    req_headers = dict(kwargs.get('headers') or self.default_headers)
+                    req_headers['User-Agent'] = self._getrandomua()
+                    kwargs['headers'] = req_headers
+            proxies, resp = override_proxies or self._autosetproxies(), None
+            try: (resp := sess.get(url, proxies=proxies, **kwargs)).raise_for_status()
+            except Exception as err: self.logger_handle.error(f'{self.source}.get >>> {url} (Error: {err}; status={getattr(resp, "status_code", None)})', disable_print=self.disable_print); continue
             return resp
         return resp
     '''post'''
     def post(self, url, **kwargs):
         if 'cookies' not in kwargs: kwargs['cookies'] = self.default_cookies
         if 'impersonate' not in kwargs and self.enable_curl_cffi: kwargs['impersonate'] = random.choice(self.cc_impersonates)
+        kwargs.setdefault('timeout', self.default_timeout)
+        override_proxies = kwargs.pop('proxies', None)
+        resp = None
         for _ in range(self.max_retries):
-            if not self.maintain_session: self._initsession(); self.random_update_ua and self.session.headers.update({'User-Agent': UserAgent().random})
-            proxies, resp = kwargs.pop('proxies', None) or self._autosetproxies(), None
-            try: (resp := self.session.post(url, proxies=proxies, **kwargs)).raise_for_status()
-            except Exception as err: self.logger_handle.error(f'{self.source}.post >>> {url} (Error: {err}; status={getattr(locals().get("resp"), "status_code", None)})', disable_print=self.disable_print); continue
+            sess = self.session
+            if not self.maintain_session:
+                sess.cookies.clear()
+                if self.random_update_ua:
+                    req_headers = dict(kwargs.get('headers') or self.default_headers)
+                    req_headers['User-Agent'] = self._getrandomua()
+                    kwargs['headers'] = req_headers
+            proxies, resp = override_proxies or self._autosetproxies(), None
+            try: (resp := sess.post(url, proxies=proxies, **kwargs)).raise_for_status()
+            except Exception as err: self.logger_handle.error(f'{self.source}.post >>> {url} (Error: {err}; status={getattr(resp, "status_code", None)})', disable_print=self.disable_print); continue
             return resp
         return resp
     '''_savetopkl'''

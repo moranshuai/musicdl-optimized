@@ -9,31 +9,59 @@ WeChat Official Account (微信公众号):
 from __future__ import annotations
 import re
 import os
+import sys
 import html
-import emoji
 import errno
 import shutil
-import bleach
-import filetype
 import requests
 import mimetypes
 import functools
-import puremagic
+import threading
 import subprocess
-import json_repair
 import unicodedata
 from pathlib import Path
-from bs4 import BeautifulSoup
 from contextlib import suppress
 from pathlib import PurePosixPath
-from .importutils import optionalimport
+from requests.adapters import HTTPAdapter
 from urllib.parse import urlsplit, unquote
 from requests.structures import CaseInsensitiveDict
 from pathvalidate import sanitize_filepath, sanitize_filename
 from .cmd import FFprobeAudioCodecCommand, ExtractAudioFromVideoFFmpegCommand
 from typing import TYPE_CHECKING, Protocol, Callable, Any, Dict, List, Optional, Tuple
-curl_cffi = optionalimport('curl_cffi')
 if TYPE_CHECKING: import curl_cffi as curl_cffi
+
+_RE_ESCAPED_SLASH = re.compile(r"\\/>")
+_RE_ESCAPED_CLOSE = re.compile(r"<\\/")
+_RE_UNICODE_ESC = re.compile(r"\\u([0-9a-fA-F]{4})")
+_RE_WHITESPACE = re.compile(r"\s+")
+_RE_SIMPLE_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+
+
+def _may_contain_emoji(s: str) -> bool:
+    for ch in s:
+        code = ord(ch)
+        if code < 0x00A9: continue
+        if 0x4E00 <= code <= 0x9FFF or 0x3000 <= code <= 0x303F or 0xFF00 <= code <= 0xFFEF: continue
+        return True
+    return False
+
+
+def _is_response_obj(resp: Any) -> bool:
+    if isinstance(resp, requests.Response): return True
+    cc_mod = sys.modules.get('curl_cffi')
+    if cc_mod is not None:
+        cc_reqs = getattr(cc_mod, 'requests', None)
+        cc_resp = getattr(cc_reqs, 'Response', None)
+        if cc_resp is not None and isinstance(resp, cc_resp): return True
+    return False
+
+
+def _build_pooled_session(pool_size: int = 32) -> requests.Session:
+    session = requests.Session()
+    adapter = HTTPAdapter(pool_connections=pool_size, pool_maxsize=pool_size)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    return session
 
 
 '''safefunctioncall'''
@@ -45,38 +73,55 @@ def safefunctioncall(fn):
 def legalizestring(string: str, fit_gbk: bool = True, max_len: int = 255, fit_utf8: bool = True, replace_null_string: str = 'NULL'):
     # naive process
     if not string: return replace_null_string
-    string = re.sub(r"\\/>", "/>", re.sub(r"<\\/", "</", str(string).replace(r'\"', '"')))
-    string = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), string)
+    string = str(string)
+    if '\\' in string:
+        string = _RE_ESCAPED_SLASH.sub("/>", _RE_ESCAPED_CLOSE.sub("</", string.replace(r'\"', '"')))
+        if r'\u' in string:
+            string = _RE_UNICODE_ESC.sub(lambda m: chr(int(m.group(1), 16)), string)
     # html.unescape
-    string = (n1 if (n1 := html.unescape(string)) == string else (n2 if (n2 := html.unescape(n1)) != n1 else n1))
-    # bleach.clean
-    try: string = BeautifulSoup(string, "lxml").get_text(separator="")
-    except: string = bleach.clean(string, tags=[], attributes={}, strip=True)
+    if '&' in string:
+        string = (n1 if (n1 := html.unescape(string)) == string else (n2 if (n2 := html.unescape(n1)) != n1 else n1))
+    # html strip only when angle brackets exist
+    if '<' in string and '>' in string:
+        lower_s = string.lower()
+        if '<script' in lower_s or '<style' in lower_s:
+            try:
+                from bs4 import BeautifulSoup
+                string = BeautifulSoup(string, "lxml").get_text(separator="")
+            except Exception:
+                import bleach
+                string = bleach.clean(string, tags=[], attributes={}, strip=True)
+        else:
+            string = _RE_SIMPLE_HTML_TAG.sub("", string)
     # unicodedata.normalize
-    string = unicodedata.normalize("NFC", string)
-    # emoji.replace_emoji
-    string = emoji.replace_emoji(string, replace="")
+    if not string.isascii():
+        string = unicodedata.normalize("NFC", string)
+        if _may_contain_emoji(string):
+            import emoji
+            string = emoji.replace_emoji(string, replace="")
     # isprintable
     string = "".join([ch for ch in string if ch.isprintable() and not unicodedata.category(ch).startswith("C")])
     # sanitize_filename
     string = sanitize_filename(string, max_len=max_len)
     # fix encoding
-    if fit_gbk: string = string.encode("gb18030", errors="ignore").decode("gb18030", errors="ignore")
-    if fit_utf8: string = string.encode("utf-8", errors="ignore").decode("utf-8", errors="ignore")
+    if fit_gbk and not string.isascii(): string = string.encode("gb18030", errors="ignore").decode("gb18030", errors="ignore")
+    if fit_utf8 and not string.isascii(): string = string.encode("utf-8", errors="ignore").decode("utf-8", errors="ignore")
     # return
-    return (replace_null_string if not (string := re.sub(r"\s+", " ", string).strip()) else string)
+    return (replace_null_string if not (string := _RE_WHITESPACE.sub(" ", string).strip()) else string)
 
 
 '''resp2json'''
 def resp2json(resp: requests.Response) -> dict:
-    if not isinstance(resp, ((requests.Response, curl_cffi.requests.Response) if curl_cffi else requests.Response)): return {}
+    if not _is_response_obj(resp): return {}
     try: return (resp.json() or {})
-    except Exception: return (json_repair.loads(resp.text) or {})
+    except Exception:
+        import json_repair
+        return (json_repair.loads(resp.text) or {})
 
 
 '''isvalidresp'''
 def isvalidresp(resp: requests.Response, valid_status_codes: list | tuple | set = {200, 206}):
-    if not isinstance(resp, ((requests.Response, curl_cffi.requests.Response) if curl_cffi else requests.Response)): return False
+    if not _is_response_obj(resp): return False
     if resp.status_code not in valid_status_codes: return False
     return True
 
@@ -199,16 +244,27 @@ class AudioLinkTester:
         "audio/x-ogg": "ogg", "audio/opus": "opus", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/x-m4p": "m4a", "video/mp4": "m4a", "application/flac": "flac", "application/x-flac": "flac", "application/ogg": "ogg",
         "application/x-mpegurl": "m3u8", "application/vnd.apple.mpegurl": "m3u8",
     }
-    def __init__(self, timeout: Tuple[int, int] = (5, 15), headers: Optional[dict] = None, cookies: Optional[dict] = None, verify: bool = True) -> None:
+    def __init__(self, timeout: Tuple[int, int] = (3, 8), headers: Optional[dict] = None, cookies: Optional[dict] = None, verify: bool = True) -> None:
         self.verify = verify
         self.timeout = timeout
         self.cookies = dict(cookies or {})
         self.headers = {'Accept': '*/*', 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36'}
         self.headers.update(dict(headers or {}))
-        self.session = requests.Session()
+        self._tls = threading.local()
+    @property
+    def session(self) -> requests.Session:
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = _build_pooled_session()
+            self._tls.session = sess
+        return sess
+    @session.setter
+    def session(self, value: requests.Session) -> None:
+        self._tls.session = value
     '''ffprobeaudiocodec'''
     @staticmethod
     def ffprobeaudiocodec(file_path: str) -> str | None:
+        import json_repair
         cmd, result = FFprobeAudioCodecCommand().build(file_path), '{}'
         with suppress(Exception): result = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
         streams: list[dict] = json_repair.loads(result).get("streams", [])
@@ -259,8 +315,9 @@ class AudioLinkTester:
     '''parsesizefromheaders'''
     @staticmethod
     def parsesizefromheaders(headers: CaseInsensitiveDict) -> Optional[int]:
+        if "/" in (content_range := headers.get("Content-Range", "") or ""):
+            if (total := content_range.rsplit("/", 1)[-1].strip()).isdigit(): return int(total)
         if (content_length := headers.get("Content-Length")) and str(content_length).isdigit(): return int(content_length)
-        if "/" in (content_range := headers.get("Content-Range", "") or ""): return (int(total) if (total := content_range.rsplit("/", 1)[-1].strip()).isdigit() else None)
         return None
     '''extractsuffixfromurl'''
     @staticmethod
@@ -319,6 +376,7 @@ class AudioLinkTester:
         # 3) byte sniff fallback
         if not sample_bytes: reason.append("byte sniff skipped: empty sample bytes"); return None, "NULL"
         try:
+            import filetype
             ext = self.normalizeext(getattr(guess, "extension", None) if (guess := filetype.guess(sample_bytes)) else None)
             ext = "m4a" if ext == "mp4" and self.isaudiomime(content_type) else ext
             if self.isvalidaudioext(ext): return ext, "filetype.guess(bytes)"
@@ -326,6 +384,7 @@ class AudioLinkTester:
         except Exception as exc:
             reason.append(f"filetype.guess(bytes) error: {exc}")
         try:
+            import puremagic
             matches, raw_ext = puremagic.from_string(sample_bytes), None
             if matches: raw_ext = getattr(matches[0], "extension", None) or getattr(matches[0], "name", None)
             ext = "m4a" if (ext := self.normalizeext(raw_ext)) == "mp4" and self.isaudiomime(content_type) else ext
@@ -336,11 +395,51 @@ class AudioLinkTester:
         # return
         return None, "NULL"
     '''test'''
-    def test(self, url: str, request_overrides: Optional[dict] = None, renew_session: bool = True) -> Dict[str, Any]:
-        # init
-        if renew_session: self.session.close(); self.session = requests.Session()
+    def test(self, url: str, request_overrides: Optional[dict] = None, renew_session: bool = False) -> Dict[str, Any]:
+        # init: clear cookies for isolation while preserving TCP/TLS keep-alive pool in thread-local session
+        if renew_session: self.session.cookies.clear()
         result, reason = {"ok": False, "ctype": "", "ext": "NULL", "original_download_url": url, "download_url": url, "file_size": "NULL", "file_size_bytes": 0, "method": "", "status_code": 0, "reason": []}, []
-        # 1) HEAD
+        if not url or not str(url).startswith("http"):
+            reason.append("invalid url")
+            result["reason"] = reason
+            return result
+        # 1) Single-RTT Range GET (bytes=0-4095): validates availability, exact total size via Content-Range/Content-Length, and optional byte sniff in one round-trip
+        try:
+            range_info = self.request("GET", url, request_overrides=request_overrides, range_bytes=(0, 4095))
+            range_resp: requests.Response = range_info["resp"]
+            result["status_code"], result["download_url"] = range_info["status_code"], range_info["download_url"] or url
+            result["ctype"], result["file_size_bytes"] = range_info["ctype"] or "NULL", range_info["file_size_bytes"] or 0
+            result["file_size"] = AudioLinkTester.byte2mb(result["file_size_bytes"])
+            if range_info["ok"]:
+                reason.append(f"Range GET success: status={range_info['status_code']}, ctype={range_info['ctype']!r}, final_url={range_info['download_url']!r}")
+                ext, ext_method = self.inferext(original_url=url, final_url=range_info["download_url"], content_type=range_info["ctype"], content_disposition=range_resp.headers.get("Content-Disposition"), sample_bytes=b"", reason=reason)
+                if range_info["status_code"] == 206:
+                    # Drain tiny <=4KB response so urllib3 keeps the socket alive for reuse; also usable if ext was not inferred from headers
+                    sample_bytes = self.sampleresponsebytes(range_resp, max_bytes=4096)
+                    range_resp.close()
+                    if not ext:
+                        ext, ext_method = self.inferext(original_url=url, final_url=range_info["download_url"], content_type=range_info["ctype"], content_disposition=range_resp.headers.get("Content-Disposition"), sample_bytes=sample_bytes, reason=reason)
+                else:
+                    if not ext:
+                        sample_bytes = self.sampleresponsebytes(range_resp, max_bytes=8192)
+                        ext, ext_method = self.inferext(original_url=url, final_url=range_info["download_url"], content_type=range_info["ctype"], content_disposition=range_resp.headers.get("Content-Disposition"), sample_bytes=sample_bytes, reason=reason)
+                    range_resp.close()
+                if ext:
+                    result["ext"], result["ok"], result["method"], result["reason"] = ext, True, f"requests.get(range) + {ext_method}", reason
+                    return result
+                reason.append("Range GET succeeded but could not infer a valid audio ext.")
+                result["method"], result["reason"] = "requests.get(range) + ext_inference_failed", reason
+                return result
+            else:
+                reason.append(f"Range GET returned non-2xx status: {range_info['status_code']}")
+                range_resp.close()
+                # If server explicitly rejected with 404/403/410/401, no need to retry with HEAD except 400/405/416/501 where Range itself might be disallowed
+                if range_info["status_code"] not in {400, 405, 416, 501}:
+                    result["method"], result["reason"] = "requests.get(range)", reason
+                    return result
+        except Exception as exc:
+            reason.append(f"Range GET error: {exc}")
+        # 2) HEAD fallback (for origins rejecting Range header)
         try:
             head_resp: requests.Response = (head_info := self.request("HEAD", url, request_overrides=request_overrides))["resp"]
             result["status_code"], result["download_url"] = head_info["status_code"], head_info["download_url"] or url
@@ -354,7 +453,7 @@ class AudioLinkTester:
                 reason.append("HEAD succeeded but could not infer a valid audio ext; fallback to GET.")
         except Exception as exc:
             reason.append(f"HEAD error: {exc}")
-        # 2) GET with Stream
+        # 3) Plain GET stream fallback
         try:
             get_resp: requests.Response = (get_info := self.request("GET", url, request_overrides=request_overrides))["resp"]
             result["status_code"], result["download_url"] = get_info["status_code"], get_info["download_url"] or url
@@ -371,5 +470,5 @@ class AudioLinkTester:
             reason.append(f"GET error: {exc}")
         # return
         result["reason"] = reason
-        if not result["method"]: result["method"] = "HEAD -> GET"
+        if not result["method"]: result["method"] = "Range -> HEAD -> GET"
         return result

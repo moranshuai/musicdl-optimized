@@ -181,11 +181,27 @@ class QQMusicClientUtils(object):
     enc_endpoint = "https://u.y.qq.com/cgi-bin/musics.fcg"
     music_domain = "https://isure.stream.qqmusic.qq.com/"
     COMMON_DEFAULTS: ClassVar[dict[str, str]] = {"ct": "11", "tmeAppID": "qqmusic", "format": "json", "inCharset": "utf-8", "outCharset": "utf-8", "uid": "3931641530"}
+    _qimei_lock: ClassVar = None
+    @classmethod
+    def getqimei(cls) -> QimeiResult:
+        if cls.qimei_result: return cls.qimei_result
+        import threading
+        if cls._qimei_lock is None: cls._qimei_lock = threading.Lock()
+        with cls._qimei_lock:
+            if not cls.qimei_result:
+                cls.qimei_result = cls.obtainqimei(version=cls.version, device=cls.device)
+        return cls.qimei_result
+    @classmethod
+    def refreshqimei(cls) -> QimeiResult:
+        import threading
+        if cls._qimei_lock is None: cls._qimei_lock = threading.Lock()
+        with cls._qimei_lock:
+            cls.device = Device()
+            cls.qimei_result = cls.obtainqimei(version=cls.version, device=cls.device)
+        return cls.qimei_result
     @property
     def qimei(self) -> QimeiResult:
-        if self.qimei_result: return self.qimei_result
-        self.qimei_result = QQMusicClientUtils.obtainqimei(version=QQMusicClientUtils.version, device=QQMusicClientUtils.device)
-        return self.qimei_result
+        return QQMusicClientUtils.getqimei()
     '''rsaencrypt'''
     @staticmethod
     def rsaencrypt(content: bytes):
@@ -255,10 +271,10 @@ class QQMusicClientUtils(object):
             key = base64.b64encode(QQMusicClientUtils.rsaencrypt(crypt_key.encode())).decode()
             params = base64.b64encode(QQMusicClientUtils.aesencrypt(crypt_key.encode(), orjson.dumps(payload))).decode()
             sign = QQMusicClientUtils.calcmd5(key, params, str(ts * 1000), nonce, SECRET, (extra := '{"appKey":"' + APP_KEY + '"}'))
-            (resp := requests.post("https://api.tencentmusic.com/tme/trpc/proxy", headers={"Host": "api.tencentmusic.com", "method": "GetQimei", "service": "trpc.tme_datasvr.qimeiproxy.QimeiProxy", "appid": "qimei_qq_android", "sign": QQMusicClientUtils.calcmd5("qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH", str(ts)), "user-agent": "QQMusic", "timestamp": str(ts)}, json={"app": 0, "os": 1, "qimeiParams": {"key": key, "params": params, "time": str(ts), "nonce": nonce, "sign": sign, "extra": extra}})).raise_for_status()
+            (resp := requests.post("https://api.tencentmusic.com/tme/trpc/proxy", headers={"Host": "api.tencentmusic.com", "method": "GetQimei", "service": "trpc.tme_datasvr.qimeiproxy.QimeiProxy", "appid": "qimei_qq_android", "sign": QQMusicClientUtils.calcmd5("qimei_qq_androidpzAuCmaFAaFaHrdakPjLIEqKrGnSOOvH", str(ts)), "user-agent": "QQMusic", "timestamp": str(ts)}, json={"app": 0, "os": 1, "qimeiParams": {"key": key, "params": params, "time": str(ts), "nonce": nonce, "sign": sign, "extra": extra}}, timeout=(3, 5))).raise_for_status()
             device.qimei = (data := orjson.loads(orjson.loads(resp.content)["data"])["data"])["q36"]
             return QimeiResult(q16=data["q16"], q36=data["q36"])
-        except:
+        except Exception:
             result = QimeiResult(q16="", q36="6c9d3cd110abca9b16311cee10001e717614")
         return result
     '''randomguid'''
@@ -275,7 +291,7 @@ class QQMusicClientUtils(object):
     '''buildcommonparams'''
     @staticmethod
     def buildcommonparams(credential: Credential = None, common_override: dict = None) -> dict[str, Any]:
-        common_override, credential, qimei_result = common_override or {}, credential or Credential(), QQMusicClientUtils().qimei
+        common_override, credential, qimei_result = common_override or {}, credential or Credential(), QQMusicClientUtils.getqimei()
         (common := {"cv": QQMusicClientUtils.version_code, "v": QQMusicClientUtils.version_code, "QIMEI36": qimei_result['q36']}).update(QQMusicClientUtils.COMMON_DEFAULTS)
         if bool(credential.musicid) and bool(credential.musickey): common.update({"qq": str(credential.musicid), "authst": credential.musickey, "tmeLoginType": str(credential.login_type)})
         common_override and common.update(common_override)
